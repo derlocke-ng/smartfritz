@@ -142,6 +142,12 @@ function zoneCard(zone, now) {
   } else {
     buttons.append(el("button", { class: "primary", onclick: () => openSchedule(zone) }, "Start grow"));
   }
+  buttons.append(el("button", { class: "quiet", onclick: () => {
+    const question = run
+      ? `Remove the plug "${zone.name}"? Its grow "${run.name}" ends now and stays in the history. The plug is left as it is.`
+      : `Remove the plug "${zone.name}"? Its finished grows stay in the history.`;
+    if (confirm(question)) act(api("DELETE", `/api/zones/${zone.id}`));
+  } }, "Remove plug"));
   const current = run && run.current;
   return el("article", { class: "card" },
     el("div", { class: "card-head" }, el("h3", {}, zone.name), statusPill(zone)),
@@ -251,6 +257,7 @@ const EVENT_TEXT = {
   schedule_changed: (e) => `Schedule set: ${e.detail}`,
   box_error: (e) => `FRITZ!Box: ${e.detail}`,
   box_ok: () => "FRITZ!Box reachable again",
+  plug_removed: (e) => `Plug removed: ${e.detail}`,
   box_cert: (e) => `FRITZ!Box has a new certificate, trusted automatically (${e.detail})`,
   internal_error: (e) => `Internal error: ${e.detail}`,
 };
@@ -304,11 +311,29 @@ function setHours(on, off) {
   $("#on-hours").value = on;
   $("#off-hours").value = off;
   markPreset();
+  syncStart();
 }
 
 function syncStart() {
   const growing = Boolean(dialogZone && dialogZone.run);
-  $("#start-at-row").hidden = growing && $("#start-mode").value !== "at";
+  const set = !growing || $("#start-mode").value === "at";
+  $("#start-at-row").hidden = !set;
+  $("#start-hint").hidden = !set;
+  if (set) $("#start-hint").textContent = startHint();
+}
+
+// What the set time means: said in clock times when the cycle is a day long.
+function startHint() {
+  const on = Number($("#on-hours").value), off = Number($("#off-hours").value);
+  const at = $("#start-at").value ? new Date($("#start-at").value) : null;
+  if (!at || Number.isNaN(at.getTime())) return "";
+  const clock = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const passed = at.getTime() <= Date.now();
+  if (on > 0 && off > 0 && on + off === 24) {
+    const daily = `Lights on ${clock(at)} to ${clock(new Date(at.getTime() + on * 3600000))} every day`;
+    return passed ? `${daily}, from now on.` : `${daily}, from ${when(at.getTime() / 1000)}.`;
+  }
+  return passed ? "This time has passed: the cycle is counted from it, from now on." : "";
 }
 
 function openSchedule(zone) {
@@ -339,6 +364,7 @@ document.querySelectorAll(".chip").forEach((chip, index) => {
 
 $("#on-hours").addEventListener("input", markPreset);
 $("#off-hours").addEventListener("input", markPreset);
+for (const id of ["#on-hours", "#off-hours", "#start-at"]) $(id).addEventListener("input", syncStart);
 $("#start-mode").addEventListener("change", syncStart);
 
 $("#schedule-form").addEventListener("submit", async (event) => {

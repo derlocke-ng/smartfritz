@@ -334,6 +334,34 @@ class HistoryTests(Base):
         self.store.end_run(second, T0 + H)
         self.assertEqual([run["id"] for run in self.store.runs()], [first, second])
 
+    def test_removed_plug_keeps_its_grows(self):
+        zone, run = self.grow(A)
+        self.store.add_phase(run, "bloom", 720, 720, T0 + 24 * H, T0)
+        self.store.remove_zone(zone, T0 + H)
+        self.assertEqual(self.store.zones(), [])
+        summary = self.store.run_summary(run, T0 + 9 * H)
+        self.assertEqual((summary["ended_at"], len(summary["phases"]), summary["zone_name"]), (T0 + H, 1, f"zone {A}"))
+        again = self.store.add_zone("again", A, None)
+        self.assertEqual([z["id"] for z in self.store.zones()], [again])
+
+    def test_removed_plug_without_a_grow_is_gone(self):
+        zone = self.store.add_zone("mistake", A, None)
+        self.store.add_event(zone, "problem", "x")
+        self.store.add_sample(zone, T0, 1.0, 1.0, 20.0)
+        self.store.remove_zone(zone, T0)
+        self.assertIsNone(self.store.zone(zone))
+        self.assertEqual(self.store.events(), [])
+
+    def test_older_database_gets_the_new_columns(self):
+        zone, run = self.grow(A)
+        self.store.db.execute("ALTER TABLE phases DROP COLUMN anchor")
+        self.store.db.execute("ALTER TABLE zones DROP COLUMN removed_at")
+        self.store.db.close()
+        self.store = Store(os.path.join(self.dir.name, "t.db"))
+        self.addCleanup(self.store.db.close)
+        self.assertEqual(self.store.phases(run)[0]["anchor"], self.clock.now)
+        self.assertEqual(len(self.store.zones()), 1)
+
     def test_ended_grow_drops_pending_phase(self):
         zone, run = self.grow(A)
         self.store.add_phase(run, "bloom", 720, 720, T0 + 24 * H, T0)
@@ -456,6 +484,37 @@ class WebTests(Base):
         history = json.loads(self.call("GET", "/api/runs")[1])
         self.assertIsNotNone(history[0]["ended_at"])
         self.assertIsNone(history[0]["current"])
+
+    def test_running_grow_lined_up_with_a_time_that_passed(self):
+        # Started at an odd time; 18/6 from "06:00 today", ten hours ago, is on for eight more hours.
+        self.login()
+        zid = self.post("/api/zones", {"name": "Tent", "unit_uid": A})[1]["id"]
+        rid = self.post(f"/api/zones/{zid}/runs", {"name": "g", "kind": "veg", "on_minutes": 1080, "off_minutes": 360})[1]["id"]
+        self.clock.now = T0 + 100 * H
+        six = self.clock.now - 10 * H
+        status, phase = self.post(f"/api/runs/{rid}/phases", {"kind": "veg", "on_minutes": 1080, "off_minutes": 360, "start": six})
+        self.assertEqual((status, phase["starts"]), (200, self.clock.now))
+        zone = json.loads(self.call("GET", "/api/state")[1])["zones"][0]
+        self.assertEqual((zone["desired"], zone["next_change"], zone["cycle_position"]), (True, six + 18 * H, 600))
+        self.assertEqual(zone["run"]["current"]["since"], T0)
+        self.assertEqual([p["started_at"] for p in zone["run"]["phases"]], [T0, self.clock.now])
+        self.clock.now = six + 19 * H
+        self.assertEqual(json.loads(self.call("GET", "/api/state")[1])["zones"][0]["desired"], False)
+        self.assertEqual(self.post(f"/api/runs/{rid}/phases", {"kind": "veg", "on_minutes": 60, "off_minutes": 60, "start": "soon"})[0], 400)
+
+    def test_remove_a_plug(self):
+        self.login()
+        zid = self.post("/api/zones", {"name": "Tent", "unit_uid": A})[1]["id"]
+        rid = self.post(f"/api/zones/{zid}/runs", {"name": "g", "kind": "veg", "on_minutes": 60, "off_minutes": 60})[1]["id"]
+        self.assertEqual(self.call("DELETE", f"/api/zones/{zid}", content_type="text/plain", body={})[0], 415)
+        self.assertEqual(self.call("DELETE", f"/api/zones/{zid}", {})[0], 200)
+        self.assertEqual(self.call("DELETE", f"/api/zones/{zid}", {})[0], 404)
+        self.assertEqual(json.loads(self.call("GET", "/api/state")[1])["zones"], [])
+        runs = json.loads(self.call("GET", "/api/runs")[1])
+        self.assertEqual([(r["id"], r["ended_at"], r["zone_name"]) for r in runs], [(rid, T0, "Tent")])
+        self.assertFalse(next(u for u in json.loads(self.call("GET", "/api/units")[1]) if u["uid"] == A)["taken"])
+        self.reconciler.round()
+        self.assertEqual(self.post("/api/zones", {"name": "Tent again", "unit_uid": A})[0], 200)
 
     def test_bad_schedules(self):
         self.login()
