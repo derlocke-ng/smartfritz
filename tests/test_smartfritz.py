@@ -69,9 +69,8 @@ class Base(unittest.TestCase):
         self.fake = FakeFritz()
         self.addCleanup(self.fake.close)
         self.clock = Clock()
-        self.slept = []
         self.client = FritzClient(self.fake.url, USER, PASSWORD, clock=self.clock)
-        self.reconciler = Reconciler(self.store, self.client, clock=self.clock, sleep=self.slept.append)
+        self.reconciler = Reconciler(self.store, self.client, stagger=0.0, clock=self.clock)
 
     def grow(self, uid=A, on=18, off=6, kind="veg", watts=None):
         zone = self.store.add_zone(f"zone {uid}", uid, watts)
@@ -148,7 +147,6 @@ class ReconcilerTests(Base):
         self.reconciler.round()
         self.assertTrue(self.fake.active(A))
         self.assertTrue(self.fake.active(TRETAKT))
-        self.assertEqual(self.slept, [3.0])
         self.clock.now += 5 * H
         self.reconciler.round()
         self.assertTrue(self.fake.active(A))
@@ -161,7 +159,7 @@ class ReconcilerTests(Base):
         self.grow(A, 12, 12)
         self.reconciler.round()
         self.clock.now += 13 * H
-        fresh = Reconciler(self.store, self.client, clock=self.clock, sleep=self.slept.append)
+        fresh = Reconciler(self.store, self.client, clock=self.clock)
         fresh.round()
         self.assertFalse(self.fake.active(A))
 
@@ -262,6 +260,49 @@ class ReconcilerTests(Base):
         self.assertEqual(self.reconciler.next_wait(self.clock.now), 5.0)
         self.reconciler.round()
         self.assertEqual(self.reconciler.next_wait(self.clock.now), 30.0)
+
+    def test_lamps_due_together_go_on_one_after_another(self):
+        self.store.set_setting("switch_gap", "60")
+        zones = [self.grow(uid, 12, 12)[0] for uid in (A, B, TRETAKT)]
+        on = lambda: [self.fake.active(uid) for uid in (A, B, TRETAKT)]  # noqa: E731
+        self.reconciler.round()
+        self.assertEqual(on(), [True, False, False])
+        self.assertEqual([self.reconciler.runtime[z].waiting_until for z in zones], [None, T0 + 60, T0 + 120])
+        self.clock.now += 5
+        self.reconciler.round()
+        self.assertEqual(on(), [True, False, False])
+        self.clock.now = T0 + 50
+        self.reconciler.round()
+        self.assertAlmostEqual(self.reconciler.next_wait(self.clock.now), 10.1)
+        self.clock.now = T0 + 60.1
+        self.reconciler.round()
+        self.assertEqual(on(), [True, True, False])
+        self.clock.now = T0 + 120.2
+        self.reconciler.round()
+        self.assertEqual(on(), [True, True, True])
+        self.assertIsNone(self.reconciler.runtime[zones[2]].waiting_until)
+        self.assertEqual({e["detail"] for e in self.store.events() if e["kind"] == "switch"}, {"startup"})
+        # Off is never held back.
+        self.clock.now = T0 + 12 * H
+        self.reconciler.round()
+        self.assertEqual(on(), [False, False, False])
+        # The next morning is the schedule's doing, also for the ones that waited.
+        for offset in (0, 61, 122):
+            self.clock.now = T0 + 24 * H + offset
+            self.reconciler.round()
+        self.assertEqual(on(), [True, True, True])
+        self.assertEqual([e["detail"] for e in self.store.events(limit=3)], ["schedule"] * 3)
+
+    def test_a_plug_that_does_not_follow_lets_the_others_through(self):
+        self.store.set_setting("switch_gap", "60")
+        self.grow(A, 12, 12)
+        self.grow(B, 12, 12)
+        original = self.client.set_on_off
+        self.client.set_on_off = lambda uid, active: None if uid == A else original(uid, active)
+        for _ in range(2):
+            self.reconciler.round()
+            self.clock.now += 61
+        self.assertTrue(self.fake.active(B))
 
     def test_wakes_for_a_change_inside_the_tick(self):
         self.grow(A, 1, 1)
@@ -505,6 +546,16 @@ class WebTests(Base):
         history = json.loads(self.call("GET", "/api/runs")[1])
         self.assertIsNotNone(history[0]["ended_at"])
         self.assertIsNone(history[0]["current"])
+
+    def test_settings(self):
+        self.assertEqual(self.call("GET", "/api/settings")[0], 401)
+        self.login()
+        self.assertEqual(json.loads(self.call("GET", "/api/settings")[1]), {"switch_gap": 0.0})
+        self.assertEqual(self.call("PATCH", "/api/settings", {"switch_gap": 60})[0], 200)
+        self.assertEqual(self.reconciler.gap, 60.0)
+        for bad in (-1, 901, 1.5, True, "60", None):
+            self.assertEqual(self.call("PATCH", "/api/settings", {"switch_gap": bad})[0], 400)
+        self.assertEqual(self.reconciler.gap, 60.0)
 
     def test_watts_per_schedule(self):
         self.login()

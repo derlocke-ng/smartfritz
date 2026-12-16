@@ -40,6 +40,7 @@
       <button data-tab="plugs" class="tab">Plugs</button>
       <button data-tab="history" class="tab">History</button>
       <button data-tab="log" class="tab">Log</button>
+      <button data-tab="settings" class="tab">Settings</button>
     </nav>
     <span id="box-status" class="box"></span>
     <button id="install" class="quiet" hidden>Install app</button>
@@ -52,6 +53,24 @@
     </section>
     <section id="tab-history" hidden></section>
     <section id="tab-log" hidden></section>
+    <section id="tab-settings" hidden>
+      <div class="panel settings">
+        <label>Wait between lamps going on
+          <select id="switch-gap">
+            <option value="0">No wait</option>
+            <option value="3">3 seconds</option>
+            <option value="10">10 seconds</option>
+            <option value="30">30 seconds</option>
+            <option value="60">1 minute</option>
+            <option value="120">2 minutes</option>
+            <option value="300">5 minutes</option>
+            <option value="600">10 minutes</option>
+          </select>
+        </label>
+        <p class="muted">Lamps due at the same time go on one after another, so their switch-on spikes don't add up. They still go off on time, so nights keep their full length.</p>
+        <p id="switch-gap-hint" class="muted"></p>
+      </div>
+    </section>
   </main>
 </div>
 

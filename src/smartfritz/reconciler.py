@@ -21,6 +21,8 @@ NO_LOAD_MW = 1000.0
 NOT_FOLLOWING_AFTER = 4
 NO_LOAD_AFTER = 2
 RECHECK_AFTER = 5.0
+GAP_KEY = "switch_gap"
+MAX_GAP = 900
 
 
 @dataclass
@@ -30,6 +32,7 @@ class ZoneRuntime:
     rounds_on: int = 0
     last_sample: float = 0.0
     problem: str = ""
+    waiting_until: float | None = None  # due on, but another lamp has only just gone on
 
 
 class Reconciler:
@@ -40,19 +43,25 @@ class Reconciler:
         tick: float = 30.0,
         stagger: float = 3.0,
         clock: Callable[[], float] = time.time,
-        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.store = store
         self.fritz = fritz
         self.tick_seconds = tick
         self.stagger = stagger
         self.clock = clock
-        self.sleep = sleep
         self.runtime: dict[int, ZoneRuntime] = {}
         self.units: dict[str, Unit] = {}
         self.box_error = ""
         self.last_round = 0.0
         self.recheck = False
+        self.last_on: float | None = None
+        self.queued = 0
+
+    @property
+    def gap(self) -> float:
+        """Seconds between two lamps going on: as set on the page, else the built-in default."""
+        stored = self.store.get_setting(GAP_KEY)
+        return float(stored) if stored else self.stagger
 
     def desired(self, zone: dict, now: float) -> tuple[bool | None, str, float | None]:
         """Return (wanted state or None to leave it alone, why, when it next changes)."""
@@ -88,10 +97,11 @@ class Reconciler:
         if self.box_error:
             self.store.add_event(None, "box_ok", ts=now)
         self.box_error = ""
-        switched = False
-        for zone in self.store.zones():
+        self.queued = 0
+        # Fewest tries first: a plug that does not follow must not keep the others waiting.
+        for zone in sorted(self.store.zones(), key=lambda z: self.runtime.get(z["id"], ZoneRuntime()).mismatches):
             if zone["enabled"]:
-                switched = self._zone(zone, now, switched) or switched
+                self._zone(zone, now)
         self.last_round = now
 
     def _set_problem(self, zone: dict, runtime: ZoneRuntime, problem: str, now: float) -> None:
@@ -99,52 +109,67 @@ class Reconciler:
             self.store.add_event(zone["id"], "problem" if problem else "problem_cleared", problem or runtime.problem, ts=now)
         runtime.problem = problem
 
-    def _zone(self, zone: dict, now: float, switched: bool) -> bool:
+    def _zone(self, zone: dict, now: float) -> None:
         runtime = self.runtime.setdefault(zone["id"], ZoneRuntime())
+        runtime.waiting_until = None
         unit = self.units.get(zone["unit_uid"])
         if unit is None:
             self._set_problem(zone, runtime, "the box does not list this plug", now)
-            return False
+            return
         if not unit.connected:
             self._set_problem(zone, runtime, "plug offline", now)
-            return False
+            return
         if unit.active is not None:
             self.store.record_state(zone["id"], unit.active, now)
         if now - runtime.last_sample >= SAMPLE_EVERY and (unit.power_mw is not None or unit.celsius is not None):
             self.store.add_sample(zone["id"], now, unit.power_mw, unit.energy_wh, unit.celsius)
             runtime.last_sample = now
         desired, reason, _ = self.desired(zone, now)
+        if desired and unit.active is False and not unit.locked and self._must_wait(runtime, now):
+            runtime.rounds_on = 0
+            if runtime.mismatches < NOT_FOLLOWING_AFTER:
+                self._set_problem(zone, runtime, self._condition(unit, runtime, False), now)
+            return
         changed = desired is not None and desired != runtime.last_desired
         cause = "startup" if runtime.last_desired is None else reason if changed else "correction"
         if desired is not None:
             runtime.last_desired = desired
         if desired is None or unit.active is None:
             self._set_problem(zone, runtime, self._condition(unit, runtime, False), now)
-            return False
+            return
         if unit.active == desired:
             runtime.mismatches = 0
             runtime.rounds_on = runtime.rounds_on + 1 if unit.active else 0
             self._set_problem(zone, runtime, self._condition(unit, runtime, True), now)
-            return False
+            return
         runtime.rounds_on = 0
         if unit.locked:
             self._set_problem(zone, runtime, "the plug is locked against API switching", now)
-            return False
+            return
         runtime.mismatches += 1
-        if switched:
-            self.sleep(self.stagger)  # lamp drivers draw a spike at switch-on: not all at once
+        if desired:
+            self.last_on = now
         try:
             self.fritz.set_on_off(zone["unit_uid"], desired)
         except FritzError as error:
             self.store.add_event(zone["id"], "switch_failed", str(error), active=desired, ts=now)
             self._set_problem(zone, runtime, f"switching failed: {error}", now)
-            return True
+            return
         self.store.add_event(zone["id"], "switch", cause, active=desired, ts=now)
         # Read it back soon after the first try, so the page and the light hours do not
         # lag a whole tick. Retries keep the normal pace: radios can be slow to report.
         self.recheck = self.recheck or runtime.mismatches == 1
         if runtime.mismatches >= NOT_FOLLOWING_AFTER:
             self._set_problem(zone, runtime, f"the plug is not following ({runtime.mismatches} tries)", now)
+
+    def _must_wait(self, runtime: ZoneRuntime, now: float) -> bool:
+        """Lamp drivers draw a spike at switch-on: not all at once. Only for on, so nights keep their length."""
+        gap = self.gap
+        # A last_on in the future means the clock was set back: do not wait for it.
+        if self.last_on is None or not 0 <= now - self.last_on < gap:
+            return False
+        runtime.waiting_until = self.last_on + gap * (self.queued + 1)
+        self.queued += 1
         return True
 
     @staticmethod
@@ -163,6 +188,9 @@ class Reconciler:
                 _, _, change = self.desired(zone, now)
                 if change is not None:
                     wait = min(wait, max(1.0, change - now + 0.5))
+                runtime = self.runtime.get(zone["id"])
+                if runtime and runtime.waiting_until is not None:
+                    wait = min(wait, max(0.5, runtime.waiting_until - now + 0.1))
         return wait
 
     def run(self, stop: threading.Event) -> None:

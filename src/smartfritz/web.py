@@ -14,7 +14,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 
-from .reconciler import Reconciler
+from .reconciler import GAP_KEY, MAX_GAP, Reconciler
 from .schedule import Schedule, next_lights_on
 from .store import KINDS, Store
 
@@ -109,6 +109,7 @@ class App:
             "desired": desired, "reason": reason, "next_change": change,
             "hold_until": zone["hold_until"] if reason == "hold" else None,
             "problem": runtime.problem if runtime else "",
+            "waiting_until": runtime.waiting_until if runtime else None,
             "unit": unit.to_dict() if unit else None,
             "run": self.store.run_summary(run["id"], now) if run else None,
             "phase": phase, "pending": pending, "cycle_position": cycle_position,
@@ -178,6 +179,15 @@ class App:
             return [self.store.run_summary(run["id"], now) for run in self.store.runs()]
         if (method, path) == ("GET", "/api/events"):
             return self.store.events(limit=100)
+        if path == "/api/settings":
+            if method == "PATCH":
+                gap = body.get(GAP_KEY)
+                if isinstance(gap, bool) or not isinstance(gap, int) or not 0 <= gap <= MAX_GAP:
+                    raise ApiError(400, f"{GAP_KEY} must be 0 to {MAX_GAP} whole seconds")
+                self.store.set_setting(GAP_KEY, str(gap))
+            elif method != "GET":
+                return self._not_found()
+            return {GAP_KEY: self.reconciler.gap}
         if (method, path) == ("POST", "/api/zones"):
             uid = self._text(body, "unit_uid")
             if uid not in self.reconciler.units:

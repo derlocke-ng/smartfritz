@@ -16,6 +16,9 @@ A plug without a meter gets its energy estimated from the lamp watts and the hou
 on. The watts can be set for each schedule (dimmed in veg, full in bloom) and put right afterwards
 in the History tab; a schedule without its own uses the plug's. A meter always wins.
 
+Lamps due at the same time go on one after another, 3 seconds apart; the Settings tab changes the
+wait (none to 10 minutes). Only switching on waits: lamps go off on time, so nights keep their length.
+
 A plug without a running grow is left alone. Turn off the FRITZ!Box's own timers on
 the plugs this app controls, or the two will fight.
 
