@@ -9,7 +9,8 @@ lights-on: any length works, in minutes, including always on.
 
 To move a running grow onto clock times, change its schedule with "Lights on at a set
 time" and a time that has passed: 18/6 from 06:00 today is 06:00 to midnight, from now
-on. Removing a plug ends its grow and keeps its grows in the history.
+on. Removing a plug ends its grow and keeps its grows in the history. A finished grow can be
+deleted from the History tab.
 
 A plug without a running grow is left alone. Turn off the FRITZ!Box's own timers on
 the plugs this app controls, or the two will fight.

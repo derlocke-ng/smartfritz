@@ -213,6 +213,15 @@ class App:
             self._open_run(int(match[1]))
             self.store.end_run(int(match[1]), now)
             return {}
+        if (match := re.fullmatch(r"/api/runs/(\d+)", path)) and method == "DELETE":
+            run = self.store.run(int(match[1]))
+            if run is None:
+                raise ApiError(404, "no such grow")
+            if run["ended_at"] is None:
+                raise ApiError(409, "end the grow first")
+            self.store.delete_run(run["id"])
+            self.store.add_event(None, "grow_deleted", run["name"], ts=now)
+            return {}
         if (match := re.fullmatch(r"/api/runs/(\d+)/phases", path)) and method == "POST":
             return self._add_phase(int(match[1]), body, now)
         return self._not_found()

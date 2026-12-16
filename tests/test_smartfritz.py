@@ -516,6 +516,25 @@ class WebTests(Base):
         self.reconciler.round()
         self.assertEqual(self.post("/api/zones", {"name": "Tent again", "unit_uid": A})[0], 200)
 
+    def test_delete_a_finished_grow(self):
+        self.login()
+        zid = self.post("/api/zones", {"name": "Tent", "unit_uid": A})[1]["id"]
+        schedule = {"kind": "veg", "on_minutes": 60, "off_minutes": 60}
+        test = self.post(f"/api/zones/{zid}/runs", {"name": "test", **schedule})[1]["id"]
+        self.assertEqual(self.call("DELETE", f"/api/runs/{test}", {})[0], 409)
+        self.post(f"/api/runs/{test}/end", {})
+        real = self.post(f"/api/zones/{zid}/runs", {"name": "real", **schedule})[1]["id"]
+        self.assertEqual(self.call("DELETE", f"/api/runs/{test}", {})[0], 200)
+        self.assertEqual(self.call("DELETE", f"/api/runs/{test}", {})[0], 404)
+        self.assertEqual([r["id"] for r in json.loads(self.call("GET", "/api/runs")[1])], [real])
+        self.assertEqual(self.store.phases(test), [])
+        # the last grow of a removed plug takes the plug's leftovers with it
+        self.call("DELETE", f"/api/zones/{zid}", {})
+        self.assertIsNotNone(self.store.zone(zid))
+        self.assertEqual(self.call("DELETE", f"/api/runs/{real}", {})[0], 200)
+        self.assertIsNone(self.store.zone(zid))
+        self.assertEqual(json.loads(self.call("GET", "/api/runs")[1]), [])
+
     def test_bad_schedules(self):
         self.login()
         _, zone = self.post("/api/zones", {"name": "z", "unit_uid": A})

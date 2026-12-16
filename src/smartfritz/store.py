@@ -174,6 +174,27 @@ class Store:
             self._run("DELETE FROM phases WHERE run_id=? AND started_at>?", run_id, now)
             self._run("UPDATE runs SET ended_at=? WHERE id=? AND ended_at IS NULL", now, run_id)
 
+    def delete_run(self, run_id: int) -> None:
+        """Take a finished grow out of the history. A removed plug goes with its last grow."""
+        with self.lock:
+            run = self.run(run_id)
+            if run is None or run["ended_at"] is None:
+                return
+            zone_id = run["zone_id"]
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("DELETE FROM phases WHERE run_id=?", (run_id,))
+                self.db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+                removed = self.db.execute("SELECT 1 FROM zones WHERE id=? AND removed_at IS NOT NULL", (zone_id,)).fetchone()
+                if removed and not self.db.execute("SELECT 1 FROM runs WHERE zone_id=? LIMIT 1", (zone_id,)).fetchone():
+                    for table in ("events", "samples"):
+                        self.db.execute(f"DELETE FROM {table} WHERE zone_id=?", (zone_id,))
+                    self.db.execute("DELETE FROM zones WHERE id=?", (zone_id,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+
     def phases(self, run_id: int) -> list[dict]:
         return self._all("SELECT * FROM phases WHERE run_id=? ORDER BY started_at, id", run_id)
 

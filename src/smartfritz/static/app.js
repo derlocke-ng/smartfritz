@@ -243,7 +243,10 @@ function growCard(run) {
     seconds > 0 ? splitBar(run.phases, seconds) : el("p", { class: "muted" }, "Not started yet"),
     kinds.length ? el("div", { class: "tiles" }, ...kinds.map((kind) => statTile(kind, run.totals[kind]))) : null,
     footer ? el("p", { class: "muted" }, footer) : null,
-    count ? details : null);
+    count ? details : null,
+    run.ended_at ? el("div", { class: "buttons" }, el("button", { class: "quiet", onclick: () => {
+      if (confirm(`Delete the grow "${run.name}" from the history? This cannot be undone.`)) act(api("DELETE", `/api/runs/${run.id}`));
+    } }, "Delete grow")) : null);
 }
 
 const EVENT_TEXT = {
@@ -258,6 +261,7 @@ const EVENT_TEXT = {
   box_error: (e) => `FRITZ!Box: ${e.detail}`,
   box_ok: () => "FRITZ!Box reachable again",
   plug_removed: (e) => `Plug removed: ${e.detail}`,
+  grow_deleted: (e) => `Grow deleted from the history: ${e.detail}`,
   box_cert: (e) => `FRITZ!Box has a new certificate, trusted automatically (${e.detail})`,
   internal_error: (e) => `Internal error: ${e.detail}`,
 };
