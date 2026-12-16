@@ -41,6 +41,7 @@ const duration = (seconds) => {
   if (h >= 48) return `${Math.round(h / 24)} days`;
   return h ? `${h} h ${minutes % 60} min` : `${minutes} min`;
 };
+const shortTime = (seconds) => (seconds < 60 ? `${Math.max(1, Math.round(seconds))} s` : duration(seconds));
 const when = (ts) => new Date(ts * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
 const date = (ts) => new Date(ts * 1000).toLocaleString([], { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const hours = (minutes) => String(+(minutes / 60).toFixed(2));
@@ -73,7 +74,7 @@ function showLogin() {
 function selectTab(name) {
   tab = name;
   for (const button of document.querySelectorAll(".tab")) button.classList.toggle("current", button.dataset.tab === name);
-  for (const id of ["plugs", "history", "log"]) $(`#tab-${id}`).hidden = id !== name;
+  for (const id of ["plugs", "history", "log", "settings"]) $(`#tab-${id}`).hidden = id !== name;
   refresh();
 }
 
@@ -109,6 +110,7 @@ function readings(unit) {
 function statusPill(zone) {
   const active = zone.unit ? zone.unit.active : null;
   if (active === null) return el("span", { class: "pill unknown" }, "Unknown");
+  if (zone.waiting_until !== null) return el("span", { class: "pill unknown" }, `Waiting, on in ${shortTime(zone.waiting_until - state.now)}`);
   if (zone.desired !== null && zone.desired !== active) return el("span", { class: "pill unknown" }, "Switching…");
   return el("span", { class: `pill ${active ? "on" : "off"}` }, active ? "Light on" : "Light off");
 }
@@ -289,6 +291,23 @@ async function renderLog() {
     el("span", {}, (EVENT_TEXT[e.kind] || (() => e.kind))(e))))));
 }
 
+async function renderSettings() {
+  const gap = (await api("GET", "/api/settings")).switch_gap;
+  const select = $("#switch-gap");
+  if (document.activeElement !== select) {
+    if (![...select.options].some((o) => Number(o.value) === gap)) select.append(el("option", { value: gap }, `${gap} seconds`));
+    select.value = gap;
+  }
+  const growing = state.zones.filter((z) => z.enabled && z.run).length;
+  $("#switch-gap-hint").textContent = growing > 1 && gap > 0
+    ? `With ${growing} grows running, the last lamp goes on up to ${shortTime(gap * (growing - 1))} late.` : "";
+}
+
+$("#switch-gap").addEventListener("change", (event) => {
+  event.target.blur();
+  act(api("PATCH", "/api/settings", { switch_gap: Number(event.target.value) }));
+});
+
 function renderBox() {
   const box = $("#box-status");
   const ok = state.box.ok;
@@ -308,7 +327,7 @@ async function refresh() {
   $("#app").hidden = false;
   renderBox();
   if (tab === "plugs") renderPlugs();
-  else (tab === "history" ? renderHistory() : renderLog()).catch((error) => flash(error.message));
+  else ({ history: renderHistory, log: renderLog, settings: renderSettings })[tab]().catch((error) => flash(error.message));
 }
 
 // the schedule dialog: a new grow when the zone has none, otherwise the next phase
