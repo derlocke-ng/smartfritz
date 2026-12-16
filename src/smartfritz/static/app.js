@@ -212,12 +212,21 @@ function statTile(kind, total) {
 
 function phaseRow(phase) {
   const until = phase.open ? "now" : shortDate(phase.ended_at);
-  const facts = [`${shortDate(phase.started_at)} – ${until}`, `${phase.light_hours} h light`, kwhText(phase.kwh, phase.kwh_estimated)];
+  const kwh = kwhText(phase.kwh, phase.kwh_estimated);
+  const facts = [`${shortDate(phase.started_at)} – ${until}`, `${phase.light_hours} h light`, kwh && phase.watts ? `${kwh} at ${phase.watts} W` : kwh];
+  // Only where the energy is an estimate (or missing): a meter needs no watts.
+  const setWatts = phase.kwh === null || phase.kwh_estimated ? el("button", { class: "link", onclick: () => {
+    const answer = prompt(`Lamp watts for ${KIND_LABEL[phase.kind]} ${scheduleText(phase)} (empty: the plug's own)`, phase.lamp_watts ?? "");
+    if (answer === null) return;
+    const watts = answer.trim() === "" ? null : Number(answer.replace(",", "."));
+    if (watts !== null && !(watts > 0 && watts <= 10000)) return flash("Lamp watts must be between 0 and 10000");
+    act(api("PATCH", `/api/phases/${phase.id}`, { lamp_watts: watts }));
+  } }, "Set watts") : null;
   return el("li", {},
     el("span", { class: `swatch kind-${phase.kind}` }),
     el("span", {}, `${KIND_LABEL[phase.kind]} ${scheduleText(phase)}`),
     el("span", { class: "phase-days" }, `${phase.days} d`),
-    el("span", { class: "phase-detail" }, facts.filter(Boolean).join(" · ")));
+    el("span", { class: "phase-detail" }, facts.filter(Boolean).join(" · "), setWatts ? " · " : null, setWatts));
 }
 
 function growCard(run) {
@@ -351,6 +360,9 @@ function openSchedule(zone) {
   $("#grow-name").required = !growing;
   $("#start-mode").value = "next_on";
   $("#start-at").value = localInput(new Date());
+  // A plug with a meter is measured; the others are estimated from what the lamp draws in this schedule.
+  $("#watts-row").hidden = Boolean(zone.unit && zone.unit.energy_wh !== null);
+  $("#lamp-watts").value = (zone.phase && zone.phase.lamp_watts) || zone.lamp_watts || "";
   $("#kind").value = zone.phase ? zone.phase.kind : "veg";
   if (zone.phase) setHours(+hours(zone.phase.on_minutes), +hours(zone.phase.off_minutes));
   else setHours(18, 6);
@@ -379,6 +391,7 @@ $("#schedule-form").addEventListener("submit", async (event) => {
     off_minutes: Math.round(Number($("#off-hours").value) * 60),
   };
   const at = $("#start-at").value ? new Date($("#start-at").value).getTime() / 1000 : null;
+  if (!$("#watts-row").hidden && $("#lamp-watts").value) body.lamp_watts = Number($("#lamp-watts").value);
   try {
     if (dialogZone.run) {
       const mode = $("#start-mode").value;

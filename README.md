@@ -12,6 +12,10 @@ time" and a time that has passed: 18/6 from 06:00 today is 06:00 to midnight, fr
 on. Removing a plug ends its grow and keeps its grows in the history. A finished grow can be
 deleted from the History tab.
 
+A plug without a meter gets its energy estimated from the lamp watts and the hours it was really
+on. The watts can be set for each schedule (dimmed in veg, full in bloom) and put right afterwards
+in the History tab; a schedule without its own uses the plug's. A meter always wins.
+
 A plug without a running grow is left alone. Turn off the FRITZ!Box's own timers on
 the plugs this app controls, or the two will fight.
 

@@ -320,6 +320,27 @@ class HistoryTests(Base):
         self.assertEqual(phase["kwh"], 1.0)
         self.assertTrue(phase["kwh_estimated"])
 
+    def test_each_schedule_estimates_with_its_own_watts(self):
+        # 100 W on the plug; the second schedule runs the lamp at 150 W, the third says nothing.
+        zone, run = self.grow(TRETAKT, on=24, off=0, watts=100.0)
+        self.store.record_state(zone, True, T0)
+        self.store.add_phase(run, "veg", 24 * 60, 0, T0 + 10 * H, T0, lamp_watts=150.0)
+        third = self.store.add_phase(run, "bloom", 24 * 60, 0, T0 + 20 * H, T0 + 10 * H)
+        summary = self.store.run_summary(run, T0 + 30 * H)
+        self.assertEqual([p["kwh"] for p in summary["phases"]], [1.0, 1.5, 1.0])
+        self.assertEqual([p["watts"] for p in summary["phases"]], [100.0, 150.0, 100.0])
+        self.assertEqual(summary["totals"]["veg"]["kwh"], 2.5)
+        self.store.set_phase_watts(third, 200.0)
+        self.assertEqual(self.store.run_summary(run, T0 + 30 * H)["phases"][2]["kwh"], 2.0)
+
+    def test_a_meter_wins_over_watts(self):
+        zone, run = self.grow(A)
+        self.store.set_phase_watts(self.store.phases(run)[0]["id"], 150.0)
+        for offset, wh in ((0, 100.0), (H, 200.0)):
+            self.store.add_sample(zone, T0 + offset, 1.0, wh, 20.0)
+        phase = self.store.run_summary(run, T0 + 2 * H)["phases"][0]
+        self.assertEqual((phase["kwh"], phase["kwh_estimated"], phase["watts"]), (0.1, False, None))
+
     def test_one_open_grow_per_plug(self):
         zone, _ = self.grow(A)
         import sqlite3
@@ -484,6 +505,26 @@ class WebTests(Base):
         history = json.loads(self.call("GET", "/api/runs")[1])
         self.assertIsNotNone(history[0]["ended_at"])
         self.assertIsNone(history[0]["current"])
+
+    def test_watts_per_schedule(self):
+        self.login()
+        zid = self.post("/api/zones", {"name": "Tent", "unit_uid": TRETAKT, "lamp_watts": 100})[1]["id"]
+        schedule = {"kind": "veg", "on_minutes": 1080, "off_minutes": 360}
+        run = self.post(f"/api/zones/{zid}/runs", {**schedule, "name": "Grow", "lamp_watts": 120})[1]
+        self.assertEqual(self.post(f"/api/runs/{run['id']}/phases", {**schedule, "lamp_watts": "lots"})[0], 400)
+        self.clock.now += 20 * H
+        self.assertEqual(self.post(f"/api/runs/{run['id']}/phases", {**schedule, "start": "now", "lamp_watts": 150})[0], 200)
+        phases = json.loads(self.call("GET", "/api/runs")[1])[0]["phases"]
+        self.assertEqual([p["lamp_watts"] for p in phases], [120.0, 150.0])
+        self.assertIn("150 W", self.store.events()[0]["detail"])
+        # The first schedule really ran at 80 W: put right afterwards.
+        patch = lambda path, body: self.call("PATCH", path, body)[0]  # noqa: E731
+        self.assertEqual(patch(f"/api/phases/{phases[0]['id']}", {"lamp_watts": 80}), 200)
+        self.assertEqual(patch(f"/api/phases/{phases[0]['id']}", {}), 400)
+        self.assertEqual(patch("/api/phases/999", {"lamp_watts": 80}), 404)
+        self.assertEqual(json.loads(self.call("GET", "/api/runs")[1])[0]["phases"][0]["lamp_watts"], 80.0)
+        self.assertEqual(patch(f"/api/phases/{phases[0]['id']}", {"lamp_watts": None}), 200)
+        self.assertIsNone(json.loads(self.call("GET", "/api/runs")[1])[0]["phases"][0]["lamp_watts"])
 
     def test_running_grow_lined_up_with_a_time_that_passed(self):
         # Started at an odd time; 18/6 from "06:00 today", ten hours ago, is on for eight more hours.

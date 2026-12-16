@@ -70,6 +70,7 @@
       <label>Hours on <input id="on-hours" type="number" min="0" max="168" step="0.25" required></label>
       <label>Hours off <input id="off-hours" type="number" min="0" max="168" step="0.25" required></label>
     </div>
+    <label id="watts-row">Lamp watts <input id="lamp-watts" type="number" min="1" max="10000" step="1"></label>
     <label id="start-mode-row">Starts
       <select id="start-mode">
         <option value="next_on">At the next lights-on (keeps tonight's dark period)</option>
@@ -92,7 +93,7 @@
     <h2>Add plug</h2>
     <label>Plug <select id="plug-unit" required></select></label>
     <label>Name <input id="plug-name" maxlength="80" required></label>
-    <label>Lamp watts <input id="plug-watts" type="number" min="1" max="10000" step="1" placeholder="Only for plugs without a meter"></label>
+    <label>Lamp watts <input id="plug-watts" type="number" min="1" max="10000" step="1" placeholder="Only for plugs without a meter; each schedule can set its own"></label>
     <p id="plug-error" class="error" role="alert" hidden></p>
     <div class="actions">
       <button type="button" class="quiet" data-close>Cancel</button>

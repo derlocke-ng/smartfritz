@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS phases (
   on_minutes INTEGER NOT NULL,
   off_minutes INTEGER NOT NULL,
   started_at REAL NOT NULL,
-  anchor REAL
+  anchor REAL,
+  lamp_watts REAL
 );
 CREATE INDEX IF NOT EXISTS phases_by_run ON phases(run_id, started_at);
 CREATE TABLE IF NOT EXISTS events (
@@ -70,7 +71,7 @@ class Store:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.executescript(SCHEMA)
             # Columns that came after the first release.
-            for table, column in (("zones", "removed_at"), ("phases", "anchor")):
+            for table, column in (("zones", "removed_at"), ("phases", "anchor"), ("phases", "lamp_watts")):
                 if column not in {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} REAL")
             self.db.execute("UPDATE phases SET anchor=started_at WHERE anchor IS NULL")
@@ -152,7 +153,9 @@ class Store:
     def runs(self) -> list[dict]:
         return self._all("SELECT * FROM runs ORDER BY ended_at IS NOT NULL, started_at DESC")
 
-    def start_run(self, zone_id: int, name: str, started_at: float, kind: str, on_minutes: int, off_minutes: int) -> int:
+    def start_run(
+        self, zone_id: int, name: str, started_at: float, kind: str, on_minutes: int, off_minutes: int, lamp_watts: float | None = None
+    ) -> int:
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -160,8 +163,8 @@ class Store:
                     "INSERT INTO runs(zone_id,name,started_at) VALUES(?,?,?)", (zone_id, name, started_at)
                 ).lastrowid or 0)
                 self.db.execute(
-                    "INSERT INTO phases(run_id,kind,on_minutes,off_minutes,started_at,anchor) VALUES(?,?,?,?,?,?)",
-                    (run_id, kind, on_minutes, off_minutes, started_at, started_at),
+                    "INSERT INTO phases(run_id,kind,on_minutes,off_minutes,started_at,anchor,lamp_watts) VALUES(?,?,?,?,?,?,?)",
+                    (run_id, kind, on_minutes, off_minutes, started_at, started_at, lamp_watts),
                 )
                 self.db.execute("COMMIT")
             except Exception:
@@ -198,18 +201,28 @@ class Store:
     def phases(self, run_id: int) -> list[dict]:
         return self._all("SELECT * FROM phases WHERE run_id=? ORDER BY started_at, id", run_id)
 
-    def add_phase(self, run_id: int, kind: str, on_minutes: int, off_minutes: int, started_at: float, now: float, anchor: float | None = None) -> int:
+    def add_phase(
+        self, run_id: int, kind: str, on_minutes: int, off_minutes: int, started_at: float, now: float,
+        anchor: float | None = None, lamp_watts: float | None = None,
+    ) -> int:
         """Add the next phase; it replaces one that was waiting to start.
 
         started_at is when it takes over, anchor a lights-on its cycle is counted from
         (the same moment unless the cycle is lined up with a time that has passed).
+        lamp_watts is what the lamp draws in this phase, for the plug without a meter.
         """
         with self.lock:
             self._run("DELETE FROM phases WHERE run_id=? AND started_at>?", run_id, now)
             return self._run(
-                "INSERT INTO phases(run_id,kind,on_minutes,off_minutes,started_at,anchor) VALUES(?,?,?,?,?,?)",
-                run_id, kind, on_minutes, off_minutes, started_at, started_at if anchor is None else anchor,
+                "INSERT INTO phases(run_id,kind,on_minutes,off_minutes,started_at,anchor,lamp_watts) VALUES(?,?,?,?,?,?,?)",
+                run_id, kind, on_minutes, off_minutes, started_at, started_at if anchor is None else anchor, lamp_watts,
             )
+
+    def phase(self, phase_id: int) -> dict | None:
+        return self._one("SELECT * FROM phases WHERE id=?", phase_id)
+
+    def set_phase_watts(self, phase_id: int, lamp_watts: float | None) -> None:
+        self._run("UPDATE phases SET lamp_watts=? WHERE id=?", lamp_watts, phase_id)
 
     def active_phase(self, run_id: int, now: float) -> dict | None:
         return self._one("SELECT * FROM phases WHERE run_id=? AND started_at<=? ORDER BY started_at DESC, id DESC LIMIT 1", run_id, now)
@@ -278,14 +291,17 @@ class Store:
             seconds = max(0.0, end - phase["started_at"])
             light = self.light_seconds(run["zone_id"], phase["started_at"], end)
             wh = self.energy_wh(run["zone_id"], phase["started_at"], end)
+            # Without a meter: the watts set for this phase, else the plug's.
+            watts = phase["lamp_watts"] or zone["lamp_watts"]
             estimated = False
-            if wh is None and zone["lamp_watts"]:
-                wh, estimated = zone["lamp_watts"] * light / 3600, True
+            if wh is None and watts:
+                wh, estimated = watts * light / 3600, True
             phases.append({
                 **phase, "ended_at": end, "open": index + 1 == len(started) and run["ended_at"] is None,
                 "seconds": seconds, "days": round(seconds / DAY, 1), "weeks": round(seconds / WEEK, 1),
                 "light_hours": round(light / 3600, 1),
                 "kwh": None if wh is None else round(wh / 1000, 2), "kwh_estimated": estimated,
+                "watts": watts if estimated else None,
             })
             total = totals.setdefault(phase["kind"], {"seconds": 0.0, "light_hours": 0.0, "kwh": None, "kwh_estimated": False})
             total["seconds"] += seconds

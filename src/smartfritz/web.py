@@ -222,6 +222,14 @@ class App:
             self.store.delete_run(run["id"])
             self.store.add_event(None, "grow_deleted", run["name"], ts=now)
             return {}
+        if (match := re.fullmatch(r"/api/phases/(\d+)", path)) and method == "PATCH":
+            # What the lamp drew in a phase can be put right afterwards, also in a finished grow.
+            if self.store.phase(int(match[1])) is None:
+                raise ApiError(404, "no such schedule phase")
+            if "lamp_watts" not in body:
+                raise ApiError(400, "lamp_watts is missing")
+            self.store.set_phase_watts(int(match[1]), self._watts(body))
+            return {}
         if (match := re.fullmatch(r"/api/runs/(\d+)/phases", path)) and method == "POST":
             return self._add_phase(int(match[1]), body, now)
         return self._not_found()
@@ -249,13 +257,14 @@ class App:
     def _start_run(self, zone_id: int, body: dict, now: float) -> dict:
         self._zone(zone_id)
         kind, on_minutes, off_minutes = self._schedule(body)
+        watts = self._watts(body)
         start = body.get("first_light_on", now)
         if start is None:
             start = now
         if isinstance(start, bool) or not isinstance(start, int | float):
             raise ApiError(400, "first_light_on must be a time")
         try:
-            run_id = self.store.start_run(zone_id, self._text(body, "name"), float(start), kind, on_minutes, off_minutes)
+            run_id = self.store.start_run(zone_id, self._text(body, "name"), float(start), kind, on_minutes, off_minutes, watts)
         except sqlite3.IntegrityError as error:
             raise ApiError(409, "this plug already has a grow running") from error
         self.store.add_event(zone_id, "grow_started", self._text(body, "name"), ts=now)
@@ -264,6 +273,7 @@ class App:
     def _add_phase(self, run_id: int, body: dict, now: float) -> dict:
         run = self._open_run(run_id)
         kind, on_minutes, off_minutes = self._schedule(body)
+        watts = self._watts(body)
         current = self.store.active_phase(run_id, now)
         start = body.get("start", "next_on")
         anchor = None
@@ -279,8 +289,9 @@ class App:
             at, anchor = max(float(start), now), float(start)
         else:
             raise ApiError(400, "start must be now, next_on or a time")
-        phase_id = self.store.add_phase(run_id, kind, on_minutes, off_minutes, at, now, anchor)
-        self.store.add_event(run["zone_id"], "schedule_changed", f"{kind} {on_minutes / 60:g}/{off_minutes / 60:g}", ts=now)
+        phase_id = self.store.add_phase(run_id, kind, on_minutes, off_minutes, at, now, anchor, watts)
+        detail = f"{kind} {on_minutes / 60:g}/{off_minutes / 60:g}" + (f", {watts:g} W" if watts else "")
+        self.store.add_event(run["zone_id"], "schedule_changed", detail, ts=now)
         return {"id": phase_id, "starts": at}
 
 
