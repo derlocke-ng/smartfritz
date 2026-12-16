@@ -74,10 +74,11 @@
       <select id="start-mode">
         <option value="next_on">At the next lights-on (keeps tonight's dark period)</option>
         <option value="now">Now (lights on immediately)</option>
-        <option value="at">At a set time</option>
+        <option value="at">Lights on at a set time</option>
       </select>
     </label>
     <label id="start-at-row">First lights on <input id="start-at" type="datetime-local"></label>
+    <p id="start-hint" class="muted"></p>
     <p id="schedule-error" class="error" role="alert" hidden></p>
     <div class="actions">
       <button type="button" class="quiet" data-close>Cancel</button>

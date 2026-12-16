@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS zones (
   lamp_watts REAL,
   enabled INTEGER NOT NULL DEFAULT 1,
   hold_state INTEGER,
-  hold_until REAL
+  hold_until REAL,
+  removed_at REAL
 );
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY,
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS phases (
   kind TEXT NOT NULL,
   on_minutes INTEGER NOT NULL,
   off_minutes INTEGER NOT NULL,
-  started_at REAL NOT NULL
+  started_at REAL NOT NULL,
+  anchor REAL
 );
 CREATE INDEX IF NOT EXISTS phases_by_run ON phases(run_id, started_at);
 CREATE TABLE IF NOT EXISTS events (
@@ -67,6 +69,11 @@ class Store:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.executescript(SCHEMA)
+            # Columns that came after the first release.
+            for table, column in (("zones", "removed_at"), ("phases", "anchor")):
+                if column not in {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} REAL")
+            self.db.execute("UPDATE phases SET anchor=started_at WHERE anchor IS NULL")
 
     def _all(self, sql: str, *args: object) -> list[dict]:
         with self.lock:
@@ -92,7 +99,7 @@ class Store:
     # zones
 
     def zones(self) -> list[dict]:
-        return self._all("SELECT * FROM zones ORDER BY id")
+        return self._all("SELECT * FROM zones WHERE removed_at IS NULL ORDER BY id")
 
     def zone(self, zone_id: int) -> dict | None:
         return self._one("SELECT * FROM zones WHERE id=?", zone_id)
@@ -105,6 +112,31 @@ class Store:
             if key not in ("name", "lamp_watts", "enabled"):
                 raise ValueError(key)
             self._run(f"UPDATE zones SET {key}=? WHERE id=?", value, zone_id)
+
+    def remove_zone(self, zone_id: int, now: float) -> None:
+        """Stop controlling a plug. Its grows stay in the history; a plug that never had one goes entirely."""
+        with self.lock:
+            zone = self.zone(zone_id)
+            if zone is None or zone["removed_at"] is not None:
+                return
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                if self.db.execute("SELECT 1 FROM runs WHERE zone_id=? LIMIT 1", (zone_id,)).fetchone():
+                    self.db.execute("DELETE FROM phases WHERE started_at>? AND run_id IN (SELECT id FROM runs WHERE zone_id=? AND ended_at IS NULL)", (now, zone_id))
+                    self.db.execute("UPDATE runs SET ended_at=? WHERE zone_id=? AND ended_at IS NULL", (now, zone_id))
+                    # unit_uid is unique: give it up, so the plug can be added again.
+                    self.db.execute(
+                        "UPDATE zones SET removed_at=?, enabled=0, hold_state=NULL, hold_until=NULL, unit_uid=? WHERE id=?",
+                        (now, f"removed:{zone_id}:{zone['unit_uid']}", zone_id),
+                    )
+                else:
+                    for table in ("events", "samples"):
+                        self.db.execute(f"DELETE FROM {table} WHERE zone_id=?", (zone_id,))
+                    self.db.execute("DELETE FROM zones WHERE id=?", (zone_id,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
 
     def set_hold(self, zone_id: int, state: bool | None, until: float | None) -> None:
         self._run("UPDATE zones SET hold_state=?, hold_until=? WHERE id=?", None if state is None else int(state), until, zone_id)
@@ -128,8 +160,8 @@ class Store:
                     "INSERT INTO runs(zone_id,name,started_at) VALUES(?,?,?)", (zone_id, name, started_at)
                 ).lastrowid or 0)
                 self.db.execute(
-                    "INSERT INTO phases(run_id,kind,on_minutes,off_minutes,started_at) VALUES(?,?,?,?,?)",
-                    (run_id, kind, on_minutes, off_minutes, started_at),
+                    "INSERT INTO phases(run_id,kind,on_minutes,off_minutes,started_at,anchor) VALUES(?,?,?,?,?,?)",
+                    (run_id, kind, on_minutes, off_minutes, started_at, started_at),
                 )
                 self.db.execute("COMMIT")
             except Exception:
@@ -142,16 +174,41 @@ class Store:
             self._run("DELETE FROM phases WHERE run_id=? AND started_at>?", run_id, now)
             self._run("UPDATE runs SET ended_at=? WHERE id=? AND ended_at IS NULL", now, run_id)
 
+    def delete_run(self, run_id: int) -> None:
+        """Take a finished grow out of the history. A removed plug goes with its last grow."""
+        with self.lock:
+            run = self.run(run_id)
+            if run is None or run["ended_at"] is None:
+                return
+            zone_id = run["zone_id"]
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("DELETE FROM phases WHERE run_id=?", (run_id,))
+                self.db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+                removed = self.db.execute("SELECT 1 FROM zones WHERE id=? AND removed_at IS NOT NULL", (zone_id,)).fetchone()
+                if removed and not self.db.execute("SELECT 1 FROM runs WHERE zone_id=? LIMIT 1", (zone_id,)).fetchone():
+                    for table in ("events", "samples"):
+                        self.db.execute(f"DELETE FROM {table} WHERE zone_id=?", (zone_id,))
+                    self.db.execute("DELETE FROM zones WHERE id=?", (zone_id,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+
     def phases(self, run_id: int) -> list[dict]:
         return self._all("SELECT * FROM phases WHERE run_id=? ORDER BY started_at, id", run_id)
 
-    def add_phase(self, run_id: int, kind: str, on_minutes: int, off_minutes: int, started_at: float, now: float) -> int:
-        """Add the next phase; it replaces one that was waiting to start."""
+    def add_phase(self, run_id: int, kind: str, on_minutes: int, off_minutes: int, started_at: float, now: float, anchor: float | None = None) -> int:
+        """Add the next phase; it replaces one that was waiting to start.
+
+        started_at is when it takes over, anchor a lights-on its cycle is counted from
+        (the same moment unless the cycle is lined up with a time that has passed).
+        """
         with self.lock:
             self._run("DELETE FROM phases WHERE run_id=? AND started_at>?", run_id, now)
             return self._run(
-                "INSERT INTO phases(run_id,kind,on_minutes,off_minutes,started_at) VALUES(?,?,?,?,?)",
-                run_id, kind, on_minutes, off_minutes, started_at,
+                "INSERT INTO phases(run_id,kind,on_minutes,off_minutes,started_at,anchor) VALUES(?,?,?,?,?,?)",
+                run_id, kind, on_minutes, off_minutes, started_at, started_at if anchor is None else anchor,
             )
 
     def active_phase(self, run_id: int, now: float) -> dict | None:

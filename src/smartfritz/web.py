@@ -102,7 +102,7 @@ class App:
         pending = self.store.pending_phase(run["id"], now) if run else None
         cycle_position = None
         if phase and not Schedule(phase["on_minutes"], phase["off_minutes"]).constant:
-            cycle_position = ((now - phase["started_at"]) % ((phase["on_minutes"] + phase["off_minutes"]) * 60)) / 60
+            cycle_position = ((now - phase["anchor"]) % ((phase["on_minutes"] + phase["off_minutes"]) * 60)) / 60
         return {
             "id": zone["id"], "name": zone["name"], "unit_uid": zone["unit_uid"], "lamp_watts": zone["lamp_watts"],
             "enabled": bool(zone["enabled"]),
@@ -157,7 +157,7 @@ class App:
 
     def _zone(self, zone_id: int) -> dict:
         zone = self.store.zone(zone_id)
-        if zone is None:
+        if zone is None or zone["removed_at"] is not None:
             raise ApiError(404, "no such plug")
         return zone
 
@@ -189,7 +189,12 @@ class App:
 
         if match := re.fullmatch(r"/api/zones/(\d+)", path):
             zone_id = int(match[1])
-            self._zone(zone_id)
+            zone = self._zone(zone_id)
+            if method == "DELETE":
+                self.store.remove_zone(zone_id, now)
+                self.reconciler.runtime.pop(zone_id, None)
+                self.store.add_event(None, "plug_removed", zone["name"], ts=now)
+                return {}
             if method == "PATCH":
                 fields: dict[str, object] = {}
                 if "name" in body:
@@ -207,6 +212,15 @@ class App:
         if (match := re.fullmatch(r"/api/runs/(\d+)/end", path)) and method == "POST":
             self._open_run(int(match[1]))
             self.store.end_run(int(match[1]), now)
+            return {}
+        if (match := re.fullmatch(r"/api/runs/(\d+)", path)) and method == "DELETE":
+            run = self.store.run(int(match[1]))
+            if run is None:
+                raise ApiError(404, "no such grow")
+            if run["ended_at"] is None:
+                raise ApiError(409, "end the grow first")
+            self.store.delete_run(run["id"])
+            self.store.add_event(None, "grow_deleted", run["name"], ts=now)
             return {}
         if (match := re.fullmatch(r"/api/runs/(\d+)/phases", path)) and method == "POST":
             return self._add_phase(int(match[1]), body, now)
@@ -252,17 +266,20 @@ class App:
         kind, on_minutes, off_minutes = self._schedule(body)
         current = self.store.active_phase(run_id, now)
         start = body.get("start", "next_on")
+        anchor = None
         if start == "now":
             at = now
         elif start == "next_on":
             if current is None:
                 raise ApiError(400, "the grow has not started yet")
-            at = next_lights_on(Schedule(current["on_minutes"], current["off_minutes"]), current["started_at"], now)
-        elif isinstance(start, int | float) and not isinstance(start, bool) and start >= now:
-            at = float(start)
+            at = next_lights_on(Schedule(current["on_minutes"], current["off_minutes"]), current["anchor"], now)
+        elif isinstance(start, int | float) and not isinstance(start, bool):
+            # A time that has passed lines the cycle up with it, from now on: 06:00 today
+            # with 18/6 is 06:00 to midnight. The history keeps what really happened.
+            at, anchor = max(float(start), now), float(start)
         else:
-            raise ApiError(400, "start must be now, next_on or a future time")
-        phase_id = self.store.add_phase(run_id, kind, on_minutes, off_minutes, at, now)
+            raise ApiError(400, "start must be now, next_on or a time")
+        phase_id = self.store.add_phase(run_id, kind, on_minutes, off_minutes, at, now, anchor)
         self.store.add_event(run["zone_id"], "schedule_changed", f"{kind} {on_minutes / 60:g}/{off_minutes / 60:g}", ts=now)
         return {"id": phase_id, "starts": at}
 
@@ -357,6 +374,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:  # noqa: N802
         self._handle("PATCH")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._handle("DELETE")
 
 
 def make_server(app: App, bind: str, port: int) -> ThreadingHTTPServer:

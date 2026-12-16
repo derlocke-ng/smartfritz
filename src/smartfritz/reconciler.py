@@ -68,7 +68,7 @@ class Reconciler:
         if phase is None:
             return None, "not started", None
         schedule = Schedule(phase["on_minutes"], phase["off_minutes"])
-        state, change = evaluate(schedule, phase["started_at"], now)
+        state, change = evaluate(schedule, phase["anchor"], now)
         pending = self.store.pending_phase(run["id"], now)
         if pending and (change is None or pending["started_at"] < change):
             change = pending["started_at"]
