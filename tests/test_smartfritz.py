@@ -304,6 +304,59 @@ class ReconcilerTests(Base):
             self.clock.now += 61
         self.assertTrue(self.fake.active(B))
 
+    def test_ending_a_grow_ends_its_hold(self):
+        zone, run = self.grow(A, 12, 12)
+        self.reconciler.round()
+        self.store.set_hold(zone, True, T0 + 12 * H)
+        self.store.end_run(run, T0 + H)
+        self.clock.now = T0 + 5 * H
+        self.assertEqual(self.reconciler.desired(self.store.zone(zone), self.clock.now)[:2], (None, "no grow"))
+        self.assertIsNone(self.store.zone(zone)["hold_state"])
+
+    def test_wakes_for_the_first_lights_on_of_a_grow(self):
+        zone = self.store.add_zone("z", A, None)
+        self.store.start_run(zone, "later", T0 + 10, "veg", 18 * M, 6 * M)
+        self.assertEqual(self.reconciler.desired(self.store.zone(zone), T0), (None, "not started", T0 + 10))
+        self.assertEqual(self.reconciler.next_wait(T0), 10.5)
+
+    def test_an_outage_is_not_counted_as_light(self):
+        zone, run = self.grow(TRETAKT, 24, 0, watts=100.0)
+        self.reconciler.round()
+        self.clock.now += 10
+        self.reconciler.round()  # sees it on
+        port, self.client.port = self.client.port, 1
+        for hour in range(1, 11):
+            self.clock.now = T0 + hour * H
+            self.reconciler.round()
+        self.client.port = port
+        self.clock.now = T0 + 12 * H
+        self.reconciler.round()
+        phase = self.store.run_summary(run, T0 + 14 * H)["phases"][0]
+        # Seen on for 10 s, then nothing known until hour 12, then on again: 2 h.
+        self.assertEqual((phase["light_hours"], phase["unknown_hours"]), (2.0, 12.0))
+        self.assertEqual(phase["kwh"], 0.2)
+
+    def test_an_offline_plug_is_not_counted_as_light(self):
+        zone, run = self.grow(A, 24, 0)
+        self.reconciler.round()
+        self.clock.now += 10
+        self.reconciler.round()
+        self.fake.units[0]["isConnected"] = False
+        self.clock.now = T0 + H
+        self.reconciler.round()
+        phase = self.store.run_summary(run, T0 + 5 * H)["phases"][0]
+        self.assertEqual((phase["light_hours"], phase["unknown_hours"]), (1.0, 4.0))
+
+    def test_time_smartfritz_was_down_is_not_counted_as_light(self):
+        zone, run = self.grow(A, 24, 0)
+        self.reconciler.round()
+        self.clock.now += 10
+        self.reconciler.round()
+        self.clock.now = T0 + 6 * H  # stopped after the last round, started again now
+        Reconciler(self.store, self.client, clock=self.clock).round()
+        phase = self.store.run_summary(run, T0 + 8 * H)["phases"][0]
+        self.assertEqual((phase["light_hours"], phase["unknown_hours"]), (2.0, 6.0))
+
     def test_wakes_for_a_change_inside_the_tick(self):
         self.grow(A, 1, 1)
         self.clock.now += 59 * M + 50
@@ -381,6 +434,15 @@ class HistoryTests(Base):
             self.store.add_sample(zone, T0 + offset, 1.0, wh, 20.0)
         phase = self.store.run_summary(run, T0 + 2 * H)["phases"][0]
         self.assertEqual((phase["kwh"], phase["kwh_estimated"], phase["watts"]), (0.1, False, None))
+
+    def test_meter_readings_across_a_phase_change_count_in_full(self):
+        zone, run = self.grow(A, 24, 0)
+        self.store.add_phase(run, "bloom", 12 * M, 12 * M, T0 + 10 * H + 150, T0)
+        for i in range(41):  # 1 kWh an hour, a reading every 30 minutes
+            self.store.add_sample(zone, T0 + i * 1800, 1, 500.0 * i, 20)
+        phases = self.store.run_summary(run, T0 + 20 * H)["phases"]
+        self.assertEqual([p["kwh"] for p in phases], [10.04, 9.96])
+        self.assertAlmostEqual(self.store.energy_wh(zone, T0, T0 + 20 * H), 20000.0)
 
     def test_one_open_grow_per_plug(self):
         zone, _ = self.grow(A)
@@ -644,6 +706,21 @@ class WebTests(Base):
         self.assertEqual(self.call("GET", "/healthz")[0], 200)
         self.clock.now += 1000
         self.assertEqual(self.call("GET", "/healthz")[0], 503)
+
+    def test_health_fails_when_the_box_stays_away(self):
+        self.client.port = 1
+        for minutes in (5, 9, 11):
+            self.clock.now = T0 + minutes * 60
+            self.reconciler.round()
+            status, body, _ = self.call("GET", "/healthz")
+            self.assertEqual(status, 200 if minutes < 10 else 503, minutes)
+        self.assertIn("no contact with the FRITZ!Box", json.loads(body)["problems"][0])
+
+    def test_hold_needs_a_running_grow(self):
+        self.login()
+        zid = self.post("/api/zones", {"name": "Idle", "unit_uid": A})[1]["id"]
+        self.assertEqual(self.post(f"/api/zones/{zid}/hold", {"state": True})[0], 409)
+        self.assertEqual(self.post(f"/api/zones/{zid}/hold", {"state": None})[0], 200)
 
 
 class ErrorTypes(unittest.TestCase):

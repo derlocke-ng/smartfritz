@@ -173,9 +173,11 @@ class Store:
         return run_id
 
     def end_run(self, run_id: int, now: float) -> None:
+        """End a grow: the plug is let go, a hold included, and left as it is."""
         with self.lock:
             self._run("DELETE FROM phases WHERE run_id=? AND started_at>?", run_id, now)
             self._run("UPDATE runs SET ended_at=? WHERE id=? AND ended_at IS NULL", now, run_id)
+            self._run("UPDATE zones SET hold_state=NULL, hold_until=NULL WHERE id=(SELECT zone_id FROM runs WHERE id=?)", run_id)
 
     def delete_run(self, run_id: int) -> None:
         """Take a finished grow out of the history. A removed plug goes with its last grow."""
@@ -247,33 +249,61 @@ class Store:
         row = self._one("SELECT active FROM events WHERE zone_id=? AND kind='state' ORDER BY ts DESC, id DESC LIMIT 1", zone_id)
         return None if row is None or row["active"] is None else bool(row["active"])
 
-    def record_state(self, zone_id: int, active: bool, ts: float) -> None:
-        """Note what the plug is doing, when that changed."""
-        if self.last_state(zone_id) is not active:
+    def record_state(self, zone_id: int, active: bool | None, ts: float) -> None:
+        """Note what the plug is doing, when that changed. None: from here on nobody knows."""
+        row = self._one("SELECT active FROM events WHERE zone_id=? AND kind='state' ORDER BY ts DESC, id DESC LIMIT 1", zone_id)
+        if row is None and active is None:
+            return
+        if row is None or row["active"] != (None if active is None else int(active)):
             self.add_event(zone_id, "state", active=active, ts=ts)
+
+    def mark_unknown(self, ts: float) -> None:
+        """Contact lost at ts: no plug's state is known after it, until it is read again."""
+        for zone in self.zones():
+            self.record_state(zone["id"], None, ts)
 
     def add_sample(self, zone_id: int, ts: float, power_mw: float | None, energy_wh: float | None, celsius: float | None) -> None:
         self._run("INSERT INTO samples(zone_id,ts,power_mw,energy_wh,celsius) VALUES(?,?,?,?,?)", zone_id, ts, power_mw, energy_wh, celsius)
 
     def light_seconds(self, zone_id: int, start: float, end: float) -> float:
-        """How long the plug really was on between two moments."""
+        """How long the plug was seen on between two moments."""
+        return self.state_seconds(zone_id, start, end)[0]
+
+    def state_seconds(self, zone_id: int, start: float, end: float) -> tuple[float, float]:
+        """(seconds seen on, seconds nobody knew) between two moments."""
         before = self._one(
             "SELECT active FROM events WHERE zone_id=? AND kind='state' AND ts<=? ORDER BY ts DESC, id DESC LIMIT 1", zone_id, start
         )
         changes = self._all("SELECT ts, active FROM events WHERE zone_id=? AND kind='state' AND ts>? AND ts<? ORDER BY ts, id", zone_id, start, end)
-        total, since, on = 0.0, start, bool(before and before["active"])
-        for change in changes:
-            if on:
-                total += change["ts"] - since
-            since, on = change["ts"], bool(change["active"])
-        return total + (end - since if on else 0.0)
+        on_total, unknown_total, since = 0.0, 0.0, start
+        state = before["active"] if before else 0
+        for change in [*changes, {"ts": end, "active": None}]:
+            if state is None:
+                unknown_total += change["ts"] - since
+            elif state:
+                on_total += change["ts"] - since
+            since, state = change["ts"], change["active"]
+        return on_total, unknown_total
 
     def energy_wh(self, zone_id: int, start: float, end: float) -> float | None:
-        """Metered energy between two moments, None without a meter. Counter resets are skipped."""
-        rows = self._all("SELECT energy_wh FROM samples WHERE zone_id=? AND ts>=? AND ts<=? AND energy_wh IS NOT NULL ORDER BY ts", zone_id, start, end)
-        if len(rows) < 2:
-            return None
-        return sum(max(0.0, b["energy_wh"] - a["energy_wh"]) for a, b in zip(rows, rows[1:], strict=False))
+        """Metered energy between two moments, None without a meter. Counter resets are skipped.
+
+        A stretch between two readings that crosses start or end counts with the part
+        of it that lies inside, so two phases side by side add up to the whole.
+        """
+        metered = "zone_id=? AND energy_wh IS NOT NULL"
+        rows = (
+            self._all(f"SELECT ts, energy_wh FROM samples WHERE {metered} AND ts<? ORDER BY ts DESC LIMIT 1", zone_id, start)
+            + self._all(f"SELECT ts, energy_wh FROM samples WHERE {metered} AND ts>=? AND ts<=? ORDER BY ts", zone_id, start, end)
+            + self._all(f"SELECT ts, energy_wh FROM samples WHERE {metered} AND ts>? ORDER BY ts LIMIT 1", zone_id, end)
+        )
+        total, counted = 0.0, False
+        for a, b in zip(rows, rows[1:], strict=False):
+            inside = min(b["ts"], end) - max(a["ts"], start)
+            if b["ts"] > a["ts"] and inside > 0:
+                total += max(0.0, b["energy_wh"] - a["energy_wh"]) * inside / (b["ts"] - a["ts"])
+                counted = True
+        return total if counted else None
 
     # the numbers a grow is judged by
 
@@ -289,7 +319,7 @@ class Store:
         for index, phase in enumerate(started):
             end = started[index + 1]["started_at"] if index + 1 < len(started) else finish
             seconds = max(0.0, end - phase["started_at"])
-            light = self.light_seconds(run["zone_id"], phase["started_at"], end)
+            light, unknown = self.state_seconds(run["zone_id"], phase["started_at"], end)
             wh = self.energy_wh(run["zone_id"], phase["started_at"], end)
             # Without a meter: the watts set for this phase, else the plug's.
             watts = phase["lamp_watts"] or zone["lamp_watts"]
@@ -299,7 +329,7 @@ class Store:
             phases.append({
                 **phase, "ended_at": end, "open": index + 1 == len(started) and run["ended_at"] is None,
                 "seconds": seconds, "days": round(seconds / DAY, 1), "weeks": round(seconds / WEEK, 1),
-                "light_hours": round(light / 3600, 1),
+                "light_hours": round(light / 3600, 1), "unknown_hours": round(unknown / 3600, 1),
                 "kwh": None if wh is None else round(wh / 1000, 2), "kwh_estimated": estimated,
                 "watts": watts if estimated else None,
             })

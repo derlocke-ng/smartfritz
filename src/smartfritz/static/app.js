@@ -118,6 +118,7 @@ function statusPill(zone) {
 function nextChangeText(zone, now) {
   if (zone.reason === "hold") return `Held until ${when(zone.hold_until)}, then back to the schedule`;
   if (zone.next_change === null) return zone.desired ? "Always on" : zone.desired === false ? "Always off" : "";
+  if (zone.reason === "not started") return `Lights on in ${duration(zone.next_change - now)} (${when(zone.next_change)})`;
   const verb = zone.pending && zone.pending.started_at === zone.next_change ? "New schedule" : zone.desired ? "Off" : "On";
   return `${verb} in ${duration(zone.next_change - now)} (${when(zone.next_change)})`;
 }
@@ -160,7 +161,7 @@ function zoneCard(zone, now) {
     zone.phase ? el("p", { class: "line" }, `${scheduleText(zone.phase)} · ${run.name}`) : null,
     cycleBar(zone),
     el("p", { class: "line" }, nextChangeText(zone, now)),
-    zone.pending ? el("p", { class: "muted" }, `Then ${KIND_LABEL[zone.pending.kind]} ${scheduleText(zone.pending)} from ${when(zone.pending.started_at)}`) : null,
+    zone.pending && zone.reason !== "not started" ? el("p", { class: "muted" }, `Then ${KIND_LABEL[zone.pending.kind]} ${scheduleText(zone.pending)} from ${when(zone.pending.started_at)}`) : null,
     readings(zone.unit),
     run && Object.keys(run.totals).length ? el("p", { class: "muted" }, totalsText(run)) : null,
     buttons,
@@ -215,7 +216,8 @@ function statTile(kind, total) {
 function phaseRow(phase) {
   const until = phase.open ? "now" : shortDate(phase.ended_at);
   const kwh = kwhText(phase.kwh, phase.kwh_estimated);
-  const facts = [`${shortDate(phase.started_at)} – ${until}`, `${phase.light_hours} h light`, kwh && phase.watts ? `${kwh} at ${phase.watts} W` : kwh];
+  const facts = [`${shortDate(phase.started_at)} – ${until}`, `${phase.light_hours} h light`,
+    phase.unknown_hours ? `${phase.unknown_hours} h without contact` : null, kwh && phase.watts ? `${kwh} at ${phase.watts} W` : kwh];
   // Only where the energy is an estimate (or missing): a meter needs no watts.
   const setWatts = phase.kwh === null || phase.kwh_estimated ? el("button", { class: "link", onclick: () => {
     const answer = prompt(`Lamp watts for ${KIND_LABEL[phase.kind]} ${scheduleText(phase)} (empty: the plug's own)`, phase.lamp_watts ?? "");
