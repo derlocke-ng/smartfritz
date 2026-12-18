@@ -22,6 +22,7 @@ NOT_FOLLOWING_AFTER = 4
 NO_LOAD_AFTER = 2
 RECHECK_AFTER = 5.0
 GAP_KEY = "switch_gap"
+CONTACT_KEY = "last_contact"
 MAX_GAP = 900
 
 
@@ -53,6 +54,8 @@ class Reconciler:
         self.units: dict[str, Unit] = {}
         self.box_error = ""
         self.last_round = 0.0
+        self.last_contact = 0.0
+        self.started = False
         self.recheck = False
         self.last_on: float | None = None
         self.queued = 0
@@ -75,7 +78,8 @@ class Reconciler:
             return None, "no grow", None
         phase = self.store.active_phase(run["id"], now)
         if phase is None:
-            return None, "not started", None
+            first = self.store.pending_phase(run["id"], now)
+            return None, "not started", first["started_at"] if first else None
         schedule = Schedule(phase["on_minutes"], phase["off_minutes"])
         state, change = evaluate(schedule, phase["anchor"], now)
         pending = self.store.pending_phase(run["id"], now)
@@ -86,11 +90,18 @@ class Reconciler:
     def round(self) -> None:
         now = self.clock()
         self.recheck = False
+        if not self.started:
+            # What happened while smartfritz was not running is not known.
+            self.started = True
+            stored = self.store.get_setting(CONTACT_KEY)
+            if stored:
+                self.store.mark_unknown(float(stored))
         try:
             self.units = {unit.uid: unit for unit in self.fritz.units()}
         except FritzError as error:
             if str(error) != self.box_error:
                 self.store.add_event(None, "box_error", str(error), ts=now)
+                self.store.mark_unknown(self.last_contact or now)
             self.box_error = str(error)
             self.last_round = now
             return
@@ -102,7 +113,8 @@ class Reconciler:
         for zone in sorted(self.store.zones(), key=lambda z: self.runtime.get(z["id"], ZoneRuntime()).mismatches):
             if zone["enabled"]:
                 self._zone(zone, now)
-        self.last_round = now
+        self.last_round = self.last_contact = now
+        self.store.set_setting(CONTACT_KEY, repr(now))
 
     def _set_problem(self, zone: dict, runtime: ZoneRuntime, problem: str, now: float) -> None:
         if problem != runtime.problem:
@@ -113,14 +125,11 @@ class Reconciler:
         runtime = self.runtime.setdefault(zone["id"], ZoneRuntime())
         runtime.waiting_until = None
         unit = self.units.get(zone["unit_uid"])
-        if unit is None:
-            self._set_problem(zone, runtime, "the box does not list this plug", now)
+        if unit is None or not unit.connected:
+            self.store.record_state(zone["id"], None, now)
+            self._set_problem(zone, runtime, "the box does not list this plug" if unit is None else "plug offline", now)
             return
-        if not unit.connected:
-            self._set_problem(zone, runtime, "plug offline", now)
-            return
-        if unit.active is not None:
-            self.store.record_state(zone["id"], unit.active, now)
+        self.store.record_state(zone["id"], unit.active, now)
         if now - runtime.last_sample >= SAMPLE_EVERY and (unit.power_mw is not None or unit.celsius is not None):
             self.store.add_sample(zone["id"], now, unit.power_mw, unit.energy_wh, unit.celsius)
             runtime.last_sample = now

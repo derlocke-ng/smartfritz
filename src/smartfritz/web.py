@@ -24,6 +24,7 @@ MAX_LOGIN_FAILURES = 5
 LOGIN_LOCK_SECONDS = 60.0
 HOLD_WITHOUT_CHANGE = 3600.0
 STALE_AFTER = 180.0
+BOX_GONE_AFTER = 600.0
 
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -124,8 +125,18 @@ class App:
             "zones": [self.zone_view(zone, now) for zone in self.store.zones()],
         }
 
+    def health(self) -> dict:
+        """Healthy: the loop runs and has reached the box lately. A short box restart is not a fault."""
+        now, reconciler = self.clock(), self.reconciler
+        problems = []
+        if now - reconciler.last_round >= STALE_AFTER:
+            problems.append("the loop has stopped")
+        if now - reconciler.last_contact >= BOX_GONE_AFTER:
+            problems.append(f"no contact with the FRITZ!Box: {reconciler.box_error or 'not yet'}")
+        return {"ok": not problems, "problems": problems}
+
     def healthy(self) -> bool:
-        return self.clock() - self.reconciler.last_round < STALE_AFTER
+        return self.health()["ok"]
 
     # requests
 
@@ -251,6 +262,8 @@ class App:
     def _hold(self, zone_id: int, body: dict, now: float) -> dict:
         zone = self._zone(zone_id)
         state = body.get("state")
+        if state is not None and self.store.open_run(zone_id) is None:
+            raise ApiError(409, "start a grow first: without one the plug is left alone")
         if state is None:
             self.store.set_hold(zone_id, None, None)
             self.store.add_event(zone_id, "hold_ended", "released", ts=now)
@@ -364,8 +377,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, data, content_type)
                 return
             if method == "GET" and path == "/healthz":
-                healthy = self.app.healthy()
-                self._json(200 if healthy else 503, {"ok": healthy})
+                health = self.app.health()
+                self._json(200 if health["ok"] else 503, health)
                 return
             body = self._body() if method != "GET" else {}
             if (method, path) == ("POST", "/api/login"):

@@ -19,6 +19,9 @@ in the History tab; a schedule without its own uses the plug's. A meter always w
 Lamps due at the same time go on one after another, 3 seconds apart; the Settings tab changes the
 wait (none to 10 minutes). Only switching on waits: lamps go off on time, so nights keep their length.
 
+Light hours count only what smartfritz saw: while the box, a plug or smartfritz itself was
+unreachable, the History tab lists the time as "without contact" instead of guessing.
+
 A plug without a running grow is left alone. Turn off the FRITZ!Box's own timers on
 the plugs this app controls, or the two will fight.
 
@@ -74,6 +77,9 @@ podman run -d --name smartfritz --read-only --cap-drop ALL -p 8080:8080 -v smart
 ```
 
 `SMARTFRITZ_COOKIE_SECURE=0` only for plain http, as here; behind a reverse proxy with TLS leave it out.
+
+`/healthz` answers 503, with the reason, when the loop has stopped or the FRITZ!Box has not been
+reached for 10 minutes; a box restart stays below that.
 
 ## As a kiwi module
 
